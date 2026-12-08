@@ -1,0 +1,265 @@
+name: Shared AI review
+
+# The private plugin and rubrics are fetched at runtime from an admin-configured
+# location. Nothing private is written to this file, the logs or artifacts.
+#
+# Repository variables:
+#   SHARED_AI_REVIEW_ENABLED        only "true" enables the review
+#   SHARED_AI_REVIEW_PLUGIN_REPO    owner/name of the plugin repository
+#   SHARED_AI_REVIEW_PLUGIN_REF     optional ref of the plugin repository
+#   SHARED_AI_REVIEW_PLUGIN_PATH    plugin directory inside that repository
+#   ANTHROPIC_FEDERATION_RULE_ID, ANTHROPIC_ORGANIZATION_ID,
+#   ANTHROPIC_WORKSPACE_ID, ANTHROPIC_SERVICE_ACCOUNT_ID   OIDC federation identity
+# Secret: SHARED_AI_REVIEW_FETCH_TOKEN, read-only, used only to fetch the plugin.
+
+on:
+  workflow_call:
+    inputs:
+      skip_below_lines:
+        description: Skip the model review when the diff is smaller than this and touches no sensitive path. 0 never skips.
+        type: number
+        default: 0
+      sensitive_patterns:
+        description: Newline-separated path globs that always get a review.
+        type: string
+        default: ''
+
+permissions: {}
+
+jobs:
+  review:
+    name: Review
+    if: >-
+      ${{ vars.SHARED_AI_REVIEW_ENABLED == 'true'
+      && github.event_name == 'pull_request'
+      && (github.event.action == 'opened' || github.event.action == 'ready_for_review')
+      && github.event.pull_request.draft == false
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && github.event.pull_request.user.type != 'Bot' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+      id-token: write
+    outputs:
+      fingerprint: ${{ steps.fingerprint.outputs.value }}
+      skipped: ${{ steps.size.outputs.skip }}
+    steps:
+      - name: Require identity variables
+        env:
+          ANTHROPIC_FEDERATION_RULE_ID: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
+          ANTHROPIC_ORGANIZATION_ID: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
+          ANTHROPIC_WORKSPACE_ID: ${{ vars.ANTHROPIC_WORKSPACE_ID }}
+          ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
+          SHARED_AI_REVIEW_PLUGIN_REPO: ${{ vars.SHARED_AI_REVIEW_PLUGIN_REPO }}
+          SHARED_AI_REVIEW_PLUGIN_PATH: ${{ vars.SHARED_AI_REVIEW_PLUGIN_PATH }}
+        run: |
+          for name in ANTHROPIC_FEDERATION_RULE_ID ANTHROPIC_ORGANIZATION_ID ANTHROPIC_WORKSPACE_ID ANTHROPIC_SERVICE_ACCOUNT_ID SHARED_AI_REVIEW_PLUGIN_REPO SHARED_AI_REVIEW_PLUGIN_PATH; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Missing $name"
+              exit 1
+            fi
+          done
+
+      - name: Check out the pull request head
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check out the trusted evaluator
+        uses: actions/checkout@v4
+        with:
+          repository: Clozd/clozd-mcp-skills
+          ref: main
+          path: .trusted-review
+          sparse-checkout: scripts
+          persist-credentials: false
+
+      - name: Fingerprint the newest report comment
+        id: fingerprint
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments" \
+            | jq -s 'add // [] | map({id, updated_at, user: {login: .user.login}, body})' \
+            > "$RUNNER_TEMP/comments-before.json"
+          value=$(python3 .trusted-review/scripts/evaluate-review-gate.py fingerprint --comments "$RUNNER_TEMP/comments-before.json")
+          echo "value=$value" >> "$GITHUB_OUTPUT"
+
+      - name: Decide whether the diff needs a model review
+        id: size
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          SKIP_BELOW_LINES: ${{ inputs.skip_below_lines }}
+          SENSITIVE_PATTERNS: ${{ inputs.sensitive_patterns }}
+        run: |
+          range="origin/${BASE_REF}...${HEAD_SHA}"
+          lines=$(git diff --numstat "$range" | awk '{ n += $1 + $2 } END { print n + 0 }')
+          sensitive=false
+          while IFS= read -r file; do
+            while IFS= read -r pattern; do
+              # Unquoted on purpose: the pattern is a glob.
+              # shellcheck disable=SC2053
+              if [ -n "$pattern" ] && [[ "$file" == $pattern ]]; then sensitive=true; fi
+            done <<< "$SENSITIVE_PATTERNS"
+          done < <(git diff --name-only "$range")
+          if [ "$lines" -lt "$SKIP_BELOW_LINES" ] && [ "$sensitive" = false ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Fetch the review plugin
+        if: steps.size.outputs.skip != 'true'
+        env:
+          FETCH_TOKEN: ${{ secrets.SHARED_AI_REVIEW_FETCH_TOKEN }}
+          PLUGIN_REPO: ${{ vars.SHARED_AI_REVIEW_PLUGIN_REPO }}
+          PLUGIN_REF: ${{ vars.SHARED_AI_REVIEW_PLUGIN_REF }}
+        run: |
+          if [ -z "$FETCH_TOKEN" ]; then
+            echo "::error::Missing SHARED_AI_REVIEW_FETCH_TOKEN"
+            exit 1
+          fi
+          header=$(printf 'x-access-token:%s' "$FETCH_TOKEN" | base64 -w0)
+          echo "::add-mask::$header"
+          args=(--depth 1 --quiet)
+          if [ -n "$PLUGIN_REF" ]; then args+=(--branch "$PLUGIN_REF"); fi
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $header" \
+            clone "${args[@]}" "https://github.com/${PLUGIN_REPO}.git" "$RUNNER_TEMP/review-plugin-repo"
+
+      - name: Select review areas
+        id: classify
+        if: steps.size.outputs.skip != 'true'
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PLUGIN_PATH: ${{ vars.SHARED_AI_REVIEW_PLUGIN_PATH }}
+        run: |
+          plugin_dir="$RUNNER_TEMP/review-plugin-repo/$PLUGIN_PATH"
+          classifier="$plugin_dir/skills/review-dispatch/scripts/classify-diff.sh"
+          if [ ! -f "$classifier" ]; then
+            echo "::error::Review plugin is missing its diff classifier"
+            exit 1
+          fi
+          areas=$(git diff --name-status "origin/${BASE_REF}...${HEAD_SHA}" \
+            | bash "$classifier" \
+            | awk '$1 == "RUN" { print $2 }' \
+            | paste -sd, -)
+          if [ -z "$areas" ]; then
+            echo "::error::No review areas selected"
+            exit 1
+          fi
+          echo "areas=$areas" >> "$GITHUB_OUTPUT"
+          echo "plugin_dir=$plugin_dir" >> "$GITHUB_OUTPUT"
+
+      - name: Run the review
+        if: steps.size.outputs.skip != 'true'
+        uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_federation_rule_id: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
+          anthropic_organization_id: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
+          anthropic_workspace_id: ${{ vars.ANTHROPIC_WORKSPACE_ID }}
+          anthropic_service_account_id: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
+          github_token: ${{ github.token }}
+          prompt: >-
+            /clozd-engineering-ai-code-review:code-review
+            ${{ github.repository }}#${{ github.event.pull_request.number }}
+            --mode github-action
+            --head-sha ${{ github.event.pull_request.head.sha }}
+            --areas ${{ steps.classify.outputs.areas }}
+          claude_args: >-
+            --plugin-dir ${{ steps.classify.outputs.plugin_dir }}
+            --model claude-haiku-5-5[1m]
+            --effort medium
+            --max-turns 60
+            --allowedTools "Read,Grep,Glob,Task,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr comment:*),Bash(gh api:*)"
+
+  gate:
+    name: Gate
+    needs: review
+    if: >-
+      ${{ always()
+      && vars.SHARED_AI_REVIEW_ENABLED == 'true'
+      && github.event_name == 'pull_request'
+      && github.event.pull_request.draft == false
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && github.event.pull_request.user.type != 'Bot' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Require a finished review
+        env:
+          REVIEW_RESULT: ${{ needs.review.result }}
+          REVIEW_REQUIRED: ${{ github.event.action == 'opened' || github.event.action == 'ready_for_review' }}
+        run: |
+          case "$REVIEW_RESULT" in
+            success) ;;
+            skipped)
+              if [ "$REVIEW_REQUIRED" = true ]; then
+                echo "::error::Review was skipped"
+                exit 1
+              fi ;;
+            *)
+              echo "::error::Review ${REVIEW_RESULT}"
+              exit 1 ;;
+          esac
+
+      - name: Check out the trusted evaluator
+        uses: actions/checkout@v4
+        with:
+          repository: Clozd/clozd-mcp-skills
+          ref: main
+          path: .trusted-review
+          sparse-checkout: scripts
+          persist-credentials: false
+
+      - name: Evaluate the review
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          FRESH: ${{ github.event.action == 'opened' || github.event.action == 'ready_for_review' }}
+          PRIOR_FINGERPRINT: ${{ needs.review.outputs.fingerprint }}
+          REVIEW_SKIPPED: ${{ needs.review.outputs.skipped }}
+        run: |
+          if [ "$REVIEW_SKIPPED" = true ]; then
+            echo "Review skipped: diff below the size threshold" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments" \
+            | jq -s 'add // [] | map({id, updated_at, user: {login: .user.login}, body})' \
+            > "$RUNNER_TEMP/comments.json"
+          owner="${REPO%%/*}"
+          name="${REPO#*/}"
+          gh api graphql --paginate \
+            -F owner="$owner" -F name="$name" -F number="$PR_NUMBER" \
+            -f query='query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
+              repository(owner: $owner, name: $name) {
+                pullRequest(number: $number) {
+                  reviewThreads(first: 100, after: $endCursor) {
+                    pageInfo { hasNextPage endCursor }
+                    nodes { isResolved comments(first: 100) { nodes { body } } }
+                  }
+                }
+              }
+            }' \
+            | jq -s '[.[].data.repository.pullRequest.reviewThreads.nodes[]
+                | {resolved: .isResolved, body: ([.comments.nodes[].body] | join("\n"))}]' \
+            > "$RUNNER_TEMP/threads.json"
+          mode=sync
+          if [ "$FRESH" = true ]; then mode=fresh; fi
+          python3 .trusted-review/scripts/evaluate-review-gate.py gate \
+            --comments "$RUNNER_TEMP/comments.json" \
+            --threads "$RUNNER_TEMP/threads.json" \
+            --head-sha "$HEAD_SHA" \
+            --mode "$mode" \
+            --prior-fingerprint "$PRIOR_FINGERPRINT" \
+            --summary-file "$GITHUB_STEP_SUMMARY"
