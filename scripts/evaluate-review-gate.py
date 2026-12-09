@@ -9,7 +9,7 @@ scripts/test-review-workflows.py imports it, so Actions and tests run the same c
       --head-sha SHA --mode fresh|sync [--prior-fingerprint ID:UPDATED_AT] [--summary-file F]
 
 comments.json: [{id, updated_at, user: {login}, body}, ...]
-threads.json:  [{resolved: bool, body: str}, ...]  (body = the thread's comment text)
+threads.json:  [{resolved: bool, body: str}, ...]  (body = the trusted review bot's root comment)
 """
 import argparse
 import json
@@ -19,7 +19,7 @@ import sys
 BOT_LOGIN = "github-actions[bot]"
 REPORT_MARKER = "<!-- clozd-ai-review -->"
 FINDINGS_PREFIX = "<!-- clozd-ai-review-findings-v1 "
-SHA_RE = re.compile(r"<!-- ai-review-head-sha:([0-9A-Za-z]+) -->")
+SHA_RE = re.compile(r"<!-- ai-review-head-sha:([0-9a-f]{40}) -->")
 THREAD_RE = re.compile(r"<!-- clozd-finding-id:([a-z0-9-]+) -->")
 ID_RE = re.compile(r"[a-z0-9-]+")
 SEVERITIES = ("important", "nit", "pre-existing")
@@ -80,10 +80,11 @@ def parse_findings(body):
     return findings
 
 
-def report_sha(body, head_sha):
-    if f"<!-- ai-review-head-sha:{head_sha} -->" in body:
-        return head_sha
-    match = SHA_RE.search(body)
+def report_sha(body):
+    markers = [line for line in body.splitlines() if line.startswith("<!-- ai-review-head-sha:")]
+    if len(markers) != 1:
+        return None
+    match = SHA_RE.fullmatch(markers[0])
     return match.group(1) if match else None
 
 
@@ -123,9 +124,9 @@ def evaluate(comments, threads, head_sha, fresh, prior_fingerprint=""):
     if fresh and fingerprint(comments) == (prior_fingerprint or ""):
         result["error"] = "review report unchanged since before this run"
         return result
-    sha = report_sha(report["body"], head_sha)
+    sha = report_sha(report["body"])
     if sha is None:
-        result["error"] = "review report has no head SHA marker"
+        result["error"] = "review report needs exactly one valid head SHA marker"
         return result
     if fresh and sha != head_sha:
         result["error"] = f"stale review report for {sha}, expected {head_sha}"

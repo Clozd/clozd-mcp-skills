@@ -184,6 +184,23 @@ class WorkflowContract(unittest.TestCase):
         self.assertIn("--head-sha ${{ github.event.pull_request.head.sha }}", prompt)
         self.assertIn("--areas ${{ steps.classify.outputs.areas }}", prompt)
 
+    def test_thread_query_accepts_only_trusted_root_markers(self):
+        step = next(s for s in self.shared["jobs"]["gate"]["steps"] if s["name"] == "Evaluate the review")
+        query = step["run"]
+        self.assertIn("comments(first: 1)", query)
+        start = query.index("jq -s '[.[].data.repository.pullRequest.reviewThreads.nodes[]") + len("jq -s '")
+        expression = query[start:query.index("'", start)]
+        def root(kind, login, body):
+            return {"author": {"__typename": kind, "login": login}, "body": body}
+        trusted = root("Bot", "github-actions", "trusted marker")
+        user = root("User", "github-actions", "untrusted marker")
+        rows = [{"isResolved": True, "comments": {"nodes": comments}} for comments in
+                ([user, trusted], [trusted, user], [root("Bot", "other-bot", "other")])]
+        payload = {"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": rows}}}}}
+        result = subprocess.run(["jq", "-s", expression], input=json.dumps(payload),
+                                text=True, capture_output=True, check=True)
+        self.assertEqual(json.loads(result.stdout), [{"resolved": True, "body": "trusted marker"}])
+
     def test_no_private_literals_or_artifacts(self):
         text = read(SHARED) + read(CALLER)
         self.assertNotIn("upload-artifact", text)
@@ -215,8 +232,8 @@ def thread(fid, resolved):
     return {"resolved": resolved, "body": f"text\n<!-- clozd-finding-id:{fid} -->"}
 
 
-B = "bbbb"
-A = "aaaa"
+B = "b" * 40
+A = "a" * 40
 T1 = "2026-01-01T00:00:00Z"
 T2 = "2026-01-02T00:00:00Z"
 
@@ -293,7 +310,7 @@ class GateEvaluator(unittest.TestCase):
         r = fresh([comment(1, T1, report(A, []))])
         self.assertFalse(r["passed"])
         self.assertIn("stale", r["error"])
-        self.assertFalse(fresh([comment(1, T1, report(B, []), "github-actions[bot]")], head="cccc")["passed"])
+        self.assertFalse(fresh([comment(1, T1, report(B, []), "github-actions[bot]")], head="c" * 40)["passed"])
 
     def test_malformed_reports(self):
         bad_blobs = [
@@ -310,6 +327,11 @@ class GateEvaluator(unittest.TestCase):
         no_sha = report(B, [], sha_marker=False)
         self.assertFalse(fresh([comment(1, T1, no_sha)])["passed"])
         self.assertFalse(sync([comment(1, T1, no_sha)])["passed"])
+
+    def test_ambiguous_or_malformed_head(self):
+        for body in (report("not-a-sha", []), report(A, []) + f"\n<!-- ai-review-head-sha:{B} -->"):
+            self.assertFalse(fresh([comment(1, T1, body)])["passed"])
+            self.assertFalse(sync([comment(1, T1, body)])["passed"])
 
     def test_invalid_finding_fields(self):
         cases = [

@@ -6,7 +6,7 @@ name: Shared AI review
 # Repository variables:
 #   SHARED_AI_REVIEW_ENABLED        only "true" enables the review
 #   SHARED_AI_REVIEW_PLUGIN_REPO    owner/name of the plugin repository
-#   SHARED_AI_REVIEW_PLUGIN_REF     optional ref of the plugin repository
+#   SHARED_AI_REVIEW_PLUGIN_REF     required immutable plugin commit (40 lowercase hex digits)
 #   SHARED_AI_REVIEW_PLUGIN_PATH    plugin directory inside that repository
 #   ANTHROPIC_FEDERATION_RULE_ID, ANTHROPIC_ORGANIZATION_ID,
 #   ANTHROPIC_WORKSPACE_ID, ANTHROPIC_SERVICE_ACCOUNT_ID   OIDC federation identity
@@ -120,17 +120,29 @@ jobs:
           FETCH_TOKEN: ${{ secrets.SHARED_AI_REVIEW_FETCH_TOKEN }}
           PLUGIN_REPO: ${{ vars.SHARED_AI_REVIEW_PLUGIN_REPO }}
           PLUGIN_REF: ${{ vars.SHARED_AI_REVIEW_PLUGIN_REF }}
+          PLUGIN_PATH: ${{ vars.SHARED_AI_REVIEW_PLUGIN_PATH }}
         run: |
           if [ -z "$FETCH_TOKEN" ]; then
             echo "::error::Missing SHARED_AI_REVIEW_FETCH_TOKEN"
             exit 1
           fi
+          if ! [[ "$PLUGIN_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::SHARED_AI_REVIEW_PLUGIN_REF must be a full commit SHA"
+            exit 1
+          fi
           header=$(printf 'x-access-token:%s' "$FETCH_TOKEN" | base64 -w0)
           echo "::add-mask::$header"
-          args=(--depth 1 --quiet)
-          if [ -n "$PLUGIN_REF" ]; then args+=(--branch "$PLUGIN_REF"); fi
-          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $header" \
-            clone "${args[@]}" "https://github.com/${PLUGIN_REPO}.git" "$RUNNER_TEMP/review-plugin-repo"
+          object_store=$(mktemp -d)
+          trap 'rm -rf "$object_store"' EXIT
+          git init --bare --quiet "$object_store"
+          if ! git -C "$object_store" -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $header" \
+            fetch --quiet --no-tags --depth=1 "https://github.com/${PLUGIN_REPO}.git" "$PLUGIN_REF" 2>/dev/null; then
+            echo "::error::Could not fetch the configured review plugin commit"
+            exit 1
+          fi
+          test "$(git -C "$object_store" rev-parse FETCH_HEAD)" = "$PLUGIN_REF"
+          mkdir "$RUNNER_TEMP/review-plugin"
+          git -C "$object_store" archive "$PLUGIN_REF:$PLUGIN_PATH" | tar -x -C "$RUNNER_TEMP/review-plugin"
 
       - name: Select review areas
         id: classify
@@ -138,9 +150,8 @@ jobs:
         env:
           BASE_REF: ${{ github.event.pull_request.base.ref }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          PLUGIN_PATH: ${{ vars.SHARED_AI_REVIEW_PLUGIN_PATH }}
         run: |
-          plugin_dir="$RUNNER_TEMP/review-plugin-repo/$PLUGIN_PATH"
+          plugin_dir="$RUNNER_TEMP/review-plugin"
           classifier="$plugin_dir/skills/review-dispatch/scripts/classify-diff.sh"
           if [ ! -f "$classifier" ]; then
             echo "::error::Review plugin is missing its diff classifier"
@@ -154,12 +165,16 @@ jobs:
             echo "::error::No review areas selected"
             exit 1
           fi
+          echo "classified $BASE_REF...$HEAD_SHA: $areas"
           echo "areas=$areas" >> "$GITHUB_OUTPUT"
           echo "plugin_dir=$plugin_dir" >> "$GITHUB_OUTPUT"
 
       - name: Run the review
         if: steps.size.outputs.skip != 'true'
-        uses: anthropics/claude-code-action@v1
+        uses: anthropics/claude-code-action@6fed3ca145920b639991cb756090506e1bcaf515 # v1.0.245
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1"
         with:
           anthropic_federation_rule_id: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
           anthropic_organization_id: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
@@ -177,7 +192,7 @@ jobs:
             --model claude-haiku-5-5[1m]
             --effort medium
             --max-turns 60
-            --allowedTools "Read,Grep,Glob,Task,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr comment:*),Bash(gh api:*)"
+            --allowedTools "Read,Grep,Glob,Agent,Task,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr comment:*),Bash(gh api:*)"
 
   gate:
     name: Gate
@@ -246,13 +261,16 @@ jobs:
                 pullRequest(number: $number) {
                   reviewThreads(first: 100, after: $endCursor) {
                     pageInfo { hasNextPage endCursor }
-                    nodes { isResolved comments(first: 100) { nodes { body } } }
+                    nodes { isResolved comments(first: 1) { nodes { author { __typename login } body } } }
                   }
                 }
               }
             }' \
             | jq -s '[.[].data.repository.pullRequest.reviewThreads.nodes[]
-                | {resolved: .isResolved, body: ([.comments.nodes[].body] | join("\n"))}]' \
+                | .comments.nodes[0] as $root
+                | select($root.author.__typename == "Bot" and
+                         ($root.author.login == "github-actions" or $root.author.login == "github-actions[bot]"))
+                | {resolved: .isResolved, body: $root.body}]' \
             > "$RUNNER_TEMP/threads.json"
           mode=sync
           if [ "$FRESH" = true ]; then mode=fresh; fi
