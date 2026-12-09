@@ -32,7 +32,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: python3 -m pip install --only-binary=:all: PyYAML==6.0.3
+      - run: |
+          python3 -m pip install --only-binary=:all: PyYAML==6.0.3
       - run: python3 scripts/test-review-workflows.py
       - run: python3 scripts/test-publish-review.py
       - run: node scripts/check-versions.mjs

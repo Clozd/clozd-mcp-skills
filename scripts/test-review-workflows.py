@@ -52,6 +52,13 @@ class WorkflowContract(unittest.TestCase):
         cls.caller = load_yaml(CALLER)
         cls.shared = load_yaml(SHARED)
 
+    def test_ci_provisions_yaml_before_review_tests(self):
+        ci = load_yaml(os.path.join(ROOT, ".github", "workflows", "ci.yml"))
+        runs = [s.get("run", "").strip() for s in ci["jobs"]["versions"]["steps"]]
+        install = next(i for i, run in enumerate(runs) if "pip install" in run and "PyYAML==" in run)
+        for suite in ("test-review-workflows.py", "test-publish-review.py"):
+            self.assertLess(install, runs.index("python3 scripts/" + suite))
+
     def test_caller_trigger_and_permissions(self):
         self.assertEqual(self.caller["on"], {"pull_request": {"types": ["opened", "ready_for_review", "synchronize"]}})
         self.assertEqual(self.caller["permissions"], {})
