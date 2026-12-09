@@ -6,7 +6,7 @@ scripts/test-review-workflows.py imports it, so Actions and tests run the same c
 
   evaluate-review-gate.py fingerprint --comments comments.json
   evaluate-review-gate.py gate --comments comments.json --threads threads.json \
-      --head-sha SHA --mode fresh|sync [--prior-fingerprint ID:UPDATED_AT] [--summary-file F]
+      --head-sha SHA --mode fresh|sync [--report-id ID (fresh)] [--prior-fingerprint ID:UPDATED_AT] [--summary-file F]
 
 comments.json: [{id, updated_at, user: {login}, body}, ...]
 threads.json:  [{resolved: bool, body: str}, ...]  (body = the trusted review bot's root comment)
@@ -50,15 +50,15 @@ def fingerprint(comments):
 
 
 def parse_findings(body):
-    payloads = [
-        line.rstrip()[len(FINDINGS_PREFIX):-3].strip()
-        for line in body.splitlines()
-        if line.startswith(FINDINGS_PREFIX) and line.rstrip().endswith("-->")
-    ]
-    if not payloads:
-        raise ReportError("findings block missing")
+    # Count even incomplete markers so a second payload cannot override the first.
+    marker = FINDINGS_PREFIX.rstrip()
+    if body.count(marker) != 1:
+        raise ReportError("review report needs exactly one findings block")
+    line = next(line.rstrip() for line in body.splitlines() if marker in line)
+    if not line.startswith(FINDINGS_PREFIX) or not line.endswith("-->"):
+        raise ReportError("malformed findings block")
     try:
-        data = json.loads(payloads[-1])
+        data = json.loads(line[len(FINDINGS_PREFIX):-3])
     except ValueError as err:
         raise ReportError(f"findings block is not valid JSON: {err}") from err
     if not isinstance(data, dict) or not isinstance(data.get("findings"), list):
@@ -105,6 +105,7 @@ def judge(finding, states):
     if finding["severity"] != "important":
         return "pass", ""
     flags = states.get(finding["id"], [])
+    # A resolved matching thread records human acknowledgment for either kind of Important.
     if any(flags):
         return "pass", ""
     if flags:
@@ -114,9 +115,14 @@ def judge(finding, states):
     return "warn", "no thread (infeasible)"
 
 
-def evaluate(comments, threads, head_sha, fresh, prior_fingerprint=""):
+def evaluate(comments, threads, head_sha, fresh, prior_fingerprint="", report_id=None):
     """Return {passed, status, blocking, warnings, error}."""
     result = {"passed": False, "status": "", "blocking": [], "warnings": [], "error": ""}
+    if fresh:
+        if not report_id or not re.fullmatch(r"[1-9][0-9]*", str(report_id)):
+            result["error"] = "missing or invalid published report ID"
+            return result
+        comments = [c for c in comments if isinstance(c, dict) and str(c.get("id")) == str(report_id)]
     report = newest_report(comments)
     if report is None:
         result["error"] = "no trusted review report"
@@ -178,6 +184,7 @@ def main(argv=None):
     gate.add_argument("--head-sha", required=True)
     gate.add_argument("--mode", choices=("fresh", "sync"), required=True)
     gate.add_argument("--prior-fingerprint", default="")
+    gate.add_argument("--report-id", help="comment ID returned by this run’s publisher (fresh mode)")
     gate.add_argument("--summary-file")
     args = parser.parse_args(argv)
 
@@ -190,6 +197,7 @@ def main(argv=None):
         args.head_sha,
         args.mode == "fresh",
         args.prior_fingerprint,
+        args.report_id,
     )
     text = render(result)
     print(text)

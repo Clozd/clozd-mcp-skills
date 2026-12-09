@@ -6,6 +6,8 @@ import os
 import subprocess
 import sys
 import unittest
+import tempfile
+from pathlib import Path
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CALLER = os.path.join(ROOT, ".github", "workflows", "ai-code-review.yml")
@@ -25,16 +27,10 @@ IDENTITY = {
 
 
 def load_yaml(path):
-    """Parse YAML as data: PyYAML safe_load, else js-yaml (safe by default) through node."""
-    try:
-        import yaml
-    except ImportError:
-        script = "const y=require('js-yaml');console.log(JSON.stringify(y.load(require('fs').readFileSync(process.argv[1],'utf8'))))"
-        out = subprocess.run(["node", "-e", script, path], capture_output=True, text=True, check=True)
-        doc = json.loads(out.stdout)
-    else:
-        with open(path, encoding="utf-8") as fh:
-            doc = yaml.safe_load(fh)
+    import yaml
+
+    with open(path, encoding="utf-8") as fh:
+        doc = yaml.safe_load(fh)
     # YAML 1.1 parsers read the bare key `on` as True.
     if True in doc:
         doc["on"] = doc.pop(True)
@@ -73,6 +69,7 @@ class WorkflowContract(unittest.TestCase):
         for part in (
             "vars.SHARED_AI_REVIEW_ENABLED == 'true'",
             "github.event.pull_request.draft == false",
+            "github.event.pull_request.base.ref == 'main'",
             "github.event.pull_request.head.repo.full_name == github.repository",
             "github.event.pull_request.user.type != 'Bot'",
         ):
@@ -94,12 +91,14 @@ class WorkflowContract(unittest.TestCase):
         jobs = self.shared["jobs"]
         self.assertEqual(jobs["review"]["name"], "Review")
         self.assertEqual(jobs["gate"]["name"], "Gate")
-        self.assertEqual(jobs["gate"]["needs"], "review")
+        self.assertEqual(set(jobs["gate"]["needs"]), {"review", "publish"})
+        self.assertEqual(jobs["publish"]["needs"], "review")
         self.assertNotIn("needs", jobs["review"])
 
     def test_only_review_gets_id_token(self):
         jobs = self.shared["jobs"]
-        self.assertEqual(jobs["review"]["permissions"], {"contents": "read", "pull-requests": "write", "id-token": "write"})
+        self.assertEqual(jobs["review"]["permissions"], {"contents": "read", "pull-requests": "read", "id-token": "write"})
+        self.assertEqual(jobs["publish"]["permissions"], {"contents": "read", "pull-requests": "write"})
         self.assertEqual(jobs["gate"]["permissions"], {"contents": "read", "pull-requests": "read"})
 
     def test_shared_trust_rechecked(self):
@@ -109,6 +108,7 @@ class WorkflowContract(unittest.TestCase):
                 "vars.SHARED_AI_REVIEW_ENABLED == 'true'",
                 "github.event_name == 'pull_request'",
                 "github.event.pull_request.draft == false",
+                "github.event.pull_request.base.ref == 'main'",
                 "github.event.pull_request.head.repo.full_name == github.repository",
                 "github.event.pull_request.user.type != 'Bot'",
             ):
@@ -120,7 +120,7 @@ class WorkflowContract(unittest.TestCase):
         self.assertIn("always()", normalized(self.shared["jobs"]["gate"]["if"]))
 
     def test_trusted_ref_is_main(self):
-        for name in ("review", "gate"):
+        for name in ("review", "publish", "gate"):
             checkouts = [
                 s for s in self.shared["jobs"][name]["steps"]
                 if s.get("with", {}).get("path") == ".trusted-review"
@@ -130,7 +130,10 @@ class WorkflowContract(unittest.TestCase):
             self.assertEqual(checkouts[0]["with"]["ref"], "main")
             self.assertIs(checkouts[0]["with"]["persist-credentials"], False)
             runs = "\n".join(s.get("run", "") for s in self.shared["jobs"][name]["steps"])
-            self.assertIn(".trusted-review/scripts/evaluate-review-gate.py", runs)
+            trusted_script = "publish-review.py" if name == "review" else "evaluate-review-gate.py"
+            self.assertIn(".trusted-review/scripts/" + trusted_script, runs)
+            if name == "publish":
+                self.assertEqual(len([s for s in self.shared["jobs"][name]["steps"] if "uses" in s]), 1)
             self.assertNotIn(" scripts/evaluate-review-gate.py", runs)
 
     def test_identity_variables(self):
@@ -147,12 +150,13 @@ class WorkflowContract(unittest.TestCase):
         names = [s["name"] for s in steps]
         self.assertEqual(names[0], "Require identity variables")
         self.assertLess(names.index("Require identity variables"), names.index("Fetch the review plugin"))
-        self.assertLess(names.index("Fingerprint the newest report comment"), names.index("Run the review"))
+        publish = [s["name"] for s in self.shared["jobs"]["publish"]["steps"]]
+        self.assertLess(publish.index("Fingerprint the newest report comment"), publish.index("Publish the validated findings"))
 
     def test_missing_variable_fails_with_message(self):
         steps = self.shared["jobs"]["review"]["steps"]
         script = next(s for s in steps if s["name"] == "Require identity variables")["run"]
-        env = {k: "x" for k in list(IDENTITY.values()) + ["SHARED_AI_REVIEW_PLUGIN_REPO", "SHARED_AI_REVIEW_PLUGIN_PATH"]}
+        env = {k: "x" for k in IDENTITY.values()}
         env["PATH"] = os.environ["PATH"]
         ok = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
         self.assertEqual(ok.returncode, 0)
@@ -168,21 +172,77 @@ class WorkflowContract(unittest.TestCase):
         self.assertEqual(text.count("secrets.SHARED_AI_REVIEW_FETCH_TOKEN"), 1)
         step = next(s for s in self.shared["jobs"]["review"]["steps"] if s["name"] == "Fetch the review plugin")
         self.assertEqual(step["env"]["FETCH_TOKEN"], "${{ secrets.SHARED_AI_REVIEW_FETCH_TOKEN }}")
-        self.assertEqual(step["env"]["PLUGIN_REPO"], "${{ vars.SHARED_AI_REVIEW_PLUGIN_REPO }}")
+        for field in ("REPO", "PATH"):
+            secret = "SHARED_AI_REVIEW_PLUGIN_" + field
+            self.assertEqual(step["env"]["PLUGIN_" + field], "${{ secrets.%s }}" % secret)
+            self.assertNotIn("vars." + secret, text)
+            self.assertEqual(text.count("secrets." + secret), 1)
 
     def test_prompt_and_classifier(self):
         steps = self.shared["jobs"]["review"]["steps"]
         classify = next(s for s in steps if s["name"] == "Select review areas")["run"]
-        self.assertIn('git diff --name-status "origin/${BASE_REF}...${HEAD_SHA}"', classify)
+        self.assertIn('git diff --name-status "${BASE_SHA}...${HEAD_SHA}"', classify)
         self.assertIn("classify-diff.sh", classify)
         self.assertIn("""awk '$1 == "RUN" { print $2 }'""", classify)
         self.assertIn("paste -sd, -", classify)
         claude = next(s for s in steps if str(s.get("uses", "")).startswith("anthropics/claude-code-action"))
         prompt = normalized(claude["with"]["prompt"])
         self.assertIn("/clozd-engineering-ai-code-review:code-review ${{ github.repository }}#${{ github.event.pull_request.number }}", prompt)
-        self.assertIn("--mode github-action", prompt)
+        self.assertIn("--emit-verdict", prompt)
+        self.assertIn("--diff-range ${{ github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }}", prompt)
+        for write_tool in ("gh pr comment", "gh api:"):
+            self.assertNotIn(write_tool, claude["with"]["claude_args"])
+        self.assertEqual(str(claude["with"]["show_full_output"]).lower(), "false")
         self.assertIn("--head-sha ${{ github.event.pull_request.head.sha }}", prompt)
         self.assertIn("--areas ${{ steps.classify.outputs.areas }}", prompt)
+
+    def run_step(self, script, cwd, **env):
+        self.assertEqual(self.shared["defaults"]["run"]["shell"], "bash")
+        return subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+                              cwd=cwd, env={**os.environ, **env}, capture_output=True, text=True)
+
+    def test_pilot_inputs_and_admission_are_exact(self):
+        for name in ("review", "gate"):
+            guard = next(s for s in self.shared["jobs"][name]["steps"] if s["name"] == "Enforce pilot inputs")
+            cases = [
+                ("0", ".github/workflows/*", "main", "true", True),
+                ("1", ".github/workflows/*", "main", "true", False),
+                ("0", "*", "main", "true", False),
+                ("0", ".github/workflows/*", "MAIN", "true", False),
+                ("0", ".github/workflows/*", "main", "TRUE", False),
+            ]
+            for size, pattern, base, enabled, valid in cases:
+                run = self.run_step(guard["run"], ROOT, SKIP_BELOW_LINES=size, SENSITIVE_PATTERNS=pattern,
+                                    BASE_REF=base, PILOT_ENABLED=enabled)
+                self.assertEqual(run.returncode == 0, valid)
+
+    def test_partial_classifier_output_fails(self):
+        step = next(s for s in self.shared["jobs"]["review"]["steps"] if s.get("id") == "classify")
+        for var in ("base", "head"):
+            self.assertEqual(step["env"][var.upper() + "_SHA"], "${{ github.event.pull_request.%s.sha }}" % var)
+        with tempfile.TemporaryDirectory() as tmp:
+            classifier = Path(tmp, "review-plugin/skills/review-dispatch/scripts/classify-diff.sh")
+            classifier.parent.mkdir(parents=True)
+            classifier.write_text("cat >/dev/null\necho 'RUN code-quality'\nexit 9\n")
+            # Both sides of the comparison exist. The only failing stage is the classifier.
+            run = self.run_step(step["run"], ROOT, BASE_SHA="HEAD", HEAD_SHA="HEAD", RUNNER_TEMP=tmp,
+                                GITHUB_OUTPUT=str(Path(tmp, "output")))
+            self.assertNotEqual(run.returncode, 0)
+            self.assertFalse(Path(tmp, "output").exists())
+
+    def test_partial_github_read_never_reaches_gate(self):
+        step = next(s for s in self.shared["jobs"]["gate"]["steps"] if s["name"] == "Evaluate the review")
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp, "gh")
+            fake.write_text("#!/bin/bash\nif [[ $2 == graphql ]]; then\n"
+                            """echo '{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}'"""
+                            "\nelse echo '[]'; fi\n[[ $2 != $FAIL_AT ]]\n")
+            fake.chmod(0o755)
+            for api in ("--paginate", "graphql"):
+                run = self.run_step(step["run"], tmp, PATH=tmp + os.pathsep + os.environ["PATH"],
+                                    FAIL_AT=api, REPO="fixture/test", PR_NUMBER="1", RUNNER_TEMP=tmp)
+                self.assertEqual(run.returncode, 1, run.stderr)
+                self.assertNotIn("evaluate-review-gate.py", run.stderr)
 
     def test_thread_query_accepts_only_trusted_root_markers(self):
         step = next(s for s in self.shared["jobs"]["gate"]["steps"] if s["name"] == "Evaluate the review")
@@ -238,8 +298,8 @@ T1 = "2026-01-01T00:00:00Z"
 T2 = "2026-01-02T00:00:00Z"
 
 
-def fresh(comments, threads=(), prior="", head=B):
-    return gate.evaluate(comments, list(threads), head, True, prior)
+def fresh(comments, threads=(), prior="", head=B, report_id=1):
+    return gate.evaluate(comments, list(threads), head, True, prior, report_id)
 
 
 def sync(comments, threads=(), head=B):
@@ -305,6 +365,21 @@ class GateEvaluator(unittest.TestCase):
         self.assertIn("unchanged", r["error"])
         self.assertTrue(fresh(cs, prior=f"1:{T2}")["passed"])
         self.assertTrue(fresh(cs, prior="")["passed"])
+
+    def test_fresh_uses_the_published_comment_id(self):
+        cs = [comment(1, T1, report(B, [finding()])), comment(2, T2, report(B, []))]
+        self.assertFalse(fresh(cs, report_id=1)["passed"])
+        self.assertTrue(fresh(cs, report_id=2)["passed"])
+        for missing in (None, "", 999):
+            self.assertFalse(fresh(cs, report_id=missing)["passed"])
+
+    def test_duplicate_or_truncated_findings_fail_closed(self):
+        complete = report(B, []).splitlines()[-1]
+        for extra in (complete, complete[:-3], "<!-- clozd-ai-review-findings-v1", "  " + complete):
+            for body in (report(B, [finding()]) + "\n" + extra, extra + "\n" + report(B, [])):
+                cs = [comment(1, T1, body)]
+                for run in (fresh, sync):
+                    self.assertFalse(run(cs)["passed"])
 
     def test_stale_sha_fails_fresh(self):
         r = fresh([comment(1, T1, report(A, []))])
@@ -378,8 +453,6 @@ class GateEvaluator(unittest.TestCase):
 
 class GateCli(unittest.TestCase):
     def run_gate(self, comments, threads, *extra):
-        import tempfile
-
         with tempfile.TemporaryDirectory() as tmp:
             paths = {}
             for name, data in (("comments", comments), ("threads", threads)):
@@ -397,14 +470,12 @@ class GateCli(unittest.TestCase):
         ok, summary = self.run_gate([comment(1, T1, report(A, []))], [], "--mode", "sync")
         self.assertEqual(ok.returncode, 0)
         self.assertIn(f"carried forward {A} to {B}", summary)
-        bad, _ = self.run_gate([comment(1, T1, report(B, [finding()]))], [], "--mode", "fresh")
+        bad, _ = self.run_gate([comment(1, T1, report(B, [finding()]))], [], "--mode", "fresh", "--report-id", "1")
         self.assertEqual(bad.returncode, 1)
-        unchanged, _ = self.run_gate([comment(1, T1, report(B, []))], [], "--mode", "fresh", "--prior-fingerprint", f"1:{T1}")
+        unchanged, _ = self.run_gate([comment(1, T1, report(B, []))], [], "--mode", "fresh", "--report-id", "1", "--prior-fingerprint", f"1:{T1}")
         self.assertEqual(unchanged.returncode, 1)
 
     def test_fingerprint_command(self):
-        import tempfile
-
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "c.json")
             with open(path, "w", encoding="utf-8") as fh:
